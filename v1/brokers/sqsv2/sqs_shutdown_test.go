@@ -25,13 +25,14 @@ const shutdownTestTask = "shutdown_test_task"
 // simulating a long poll that is still open when the worker stops.
 type shutdownSQS struct {
 	SQSAPIV2
-	mu          sync.Mutex
-	messages    []types.Message
-	inFlight    map[string]types.Message
-	holdReceive chan struct{}
-	receiving   chan struct{}
-	deleted     []string
-	released    []string
+	mu           sync.Mutex
+	messages     []types.Message
+	inFlight     map[string]types.Message
+	holdReceive  chan struct{}
+	receiving    chan struct{}
+	deleted      []string
+	released     []string
+	releaseDelay int32
 }
 
 func (f *shutdownSQS) ReceiveMessage(_ context.Context, _ *awssqs.ReceiveMessageInput, _ ...func(*awssqs.Options)) (*awssqs.ReceiveMessageOutput, error) {
@@ -66,17 +67,17 @@ func (f *shutdownSQS) DeleteMessage(_ context.Context, in *awssqs.DeleteMessageI
 func (f *shutdownSQS) ChangeMessageVisibility(_ context.Context, in *awssqs.ChangeMessageVisibilityInput, _ ...func(*awssqs.Options)) (*awssqs.ChangeMessageVisibilityOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if in.VisibilityTimeout == 0 {
-		f.released = append(f.released, *in.ReceiptHandle)
-		f.messages = append(f.messages, f.inFlight[*in.ReceiptHandle])
-	}
+	// only releases change visibility here; the fake makes the message receivable again without the delay
+	f.released = append(f.released, *in.ReceiptHandle)
+	f.releaseDelay = in.VisibilityTimeout
+	f.messages = append(f.messages, f.inFlight[*in.ReceiptHandle])
 	return &awssqs.ChangeMessageVisibilityOutput{}, nil
 }
 
-func (f *shutdownSQS) calls() (deleted, released []string) {
+func (f *shutdownSQS) calls() (deleted, released []string, releaseDelay int32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]string(nil), f.deleted...), append([]string(nil), f.released...)
+	return append([]string(nil), f.deleted...), append([]string(nil), f.released...), f.releaseDelay
 }
 
 // blockingTaskProcessor signals started when Process begins, then blocks until finish is closed.
@@ -166,10 +167,10 @@ func waitFor(t *testing.T, ch <-chan struct{}, what string) {
 	}
 }
 
-func waitForConsume(t *testing.T, consumeDone <-chan error) {
+func waitForConsume(t *testing.T, startDone <-chan error) {
 	t.Helper()
 	select {
-	case err := <-consumeDone:
+	case err := <-startDone:
 		if err != nil {
 			t.Fatalf("StartConsuming returned error: %s", err)
 		}
@@ -183,12 +184,12 @@ func Test_StopConsuming_waitsForRunningTask(t *testing.T) {
 	b := newShutdownTestBroker(svc)
 	taskProcessor := newBlockingTaskProcessor(nil)
 
-	consumeDone := startConsuming(b, taskProcessor)
+	startDone := startConsuming(b, taskProcessor)
 	waitFor(t, taskProcessor.started, "the task to start")
 	stopDone := stopConsuming(b)
 
 	select {
-	case <-consumeDone:
+	case <-startDone:
 		t.Fatal("StartConsuming returned while the task was still running")
 	case <-stopDone:
 		t.Fatal("StopConsuming returned while the task was still running")
@@ -196,10 +197,10 @@ func Test_StopConsuming_waitsForRunningTask(t *testing.T) {
 	}
 
 	close(taskProcessor.finish)
-	waitForConsume(t, consumeDone)
+	waitForConsume(t, startDone)
 	waitFor(t, stopDone, "StopConsuming to return")
 
-	deleted, released := svc.calls()
+	deleted, released, _ := svc.calls()
 	if taskProcessor.finishedCount() != 1 || len(deleted) != 1 || deleted[0] != "running" {
 		t.Fatalf("want the running task finished and deleted, got finished=%d deleted=%v", taskProcessor.finishedCount(), deleted)
 	}
@@ -217,23 +218,29 @@ func Test_StopConsuming_releasesMessageReceivedWhileStopping(t *testing.T) {
 	b := newShutdownTestBroker(svc)
 	taskProcessor := newBlockingTaskProcessor(nil)
 
-	consumeDone := startConsuming(b, taskProcessor)
+	startDone := startConsuming(b, taskProcessor)
 	waitFor(t, svc.receiving, "the receive to start")
 	stopDone := stopConsuming(b)
 
 	select {
-	case <-consumeDone:
+	case <-startDone:
 		t.Fatal("StartConsuming returned before the open receive finished")
-	default:
+	case <-stopDone:
+		t.Fatal("StopConsuming returned before the open receive finished")
+	case <-time.After(200 * time.Millisecond):
 	}
 	close(svc.holdReceive)
 
-	waitForConsume(t, consumeDone)
+	waitForConsume(t, startDone)
 	waitFor(t, stopDone, "StopConsuming to return")
 
-	deleted, released := svc.calls()
+	deleted, released, releaseDelay := svc.calls()
 	if len(released) != 1 || released[0] != "unstarted" {
 		t.Fatalf("want the unstarted message released, got %v", released)
+	}
+	// visible again once receives open at the stop (up to the 20s maximum wait) have returned
+	if releaseDelay != 30 {
+		t.Fatalf("want the release delayed 30s, got %ds", releaseDelay)
 	}
 	if taskProcessor.finishedCount() != 0 || len(deleted) != 0 {
 		t.Fatalf("want the unstarted message not processed, got finished=%d deleted=%v", taskProcessor.finishedCount(), deleted)
@@ -245,12 +252,12 @@ func Test_StopConsuming_doesNotHangOnTaskErrorWhileStopping(t *testing.T) {
 	b := newShutdownTestBroker(svc)
 	taskProcessor := newBlockingTaskProcessor(errors.New("task failed"))
 
-	consumeDone := startConsuming(b, taskProcessor)
+	startDone := startConsuming(b, taskProcessor)
 	waitFor(t, taskProcessor.started, "the task to start")
 	stopDone := stopConsuming(b)
 
 	close(taskProcessor.finish)
-	waitForConsume(t, consumeDone)
+	waitForConsume(t, startDone)
 	waitFor(t, stopDone, "StopConsuming to return")
 }
 
@@ -258,11 +265,11 @@ func Test_StopConsuming_doesNotWaitForBlockedQueueHandler(t *testing.T) {
 	b := newShutdownTestBroker(&shutdownSQS{})
 	taskProcessor := &blockingQueueTaskProcessor{handlerCalled: make(chan struct{})}
 
-	consumeDone := startConsuming(b, taskProcessor)
+	startDone := startConsuming(b, taskProcessor)
 	waitFor(t, taskProcessor.handlerCalled, "the queue handler to be called")
 	stopDone := stopConsuming(b)
 
-	waitForConsume(t, consumeDone)
+	waitForConsume(t, startDone)
 	waitFor(t, stopDone, "StopConsuming to return")
 }
 
@@ -281,14 +288,14 @@ func Test_StartConsumingRetry_leavesNoMessageWithOldReceiver(t *testing.T) {
 	}
 
 	// the retried StartConsuming must get "next", even if the first call's receiving goroutine received it
-	consumeDone := startConsuming(b, taskProcessor)
+	startDone := startConsuming(b, taskProcessor)
 	waitFor(t, taskProcessor.started, "the retried StartConsuming to process the next message")
 	stopDone := stopConsuming(b)
 
-	waitForConsume(t, consumeDone)
+	waitForConsume(t, startDone)
 	waitFor(t, stopDone, "StopConsuming to return")
 
-	deleted, _ := svc.calls()
+	deleted, _, _ := svc.calls()
 	if len(deleted) != 1 || deleted[0] != "next" {
 		t.Fatalf("want the next message processed and deleted, got %v", deleted)
 	}
