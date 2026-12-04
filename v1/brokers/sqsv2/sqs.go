@@ -23,7 +23,8 @@ import (
 )
 
 const (
-	maxAWSSQSDelay = time.Minute * 15 // Max supported SQS delay is 15 min: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html
+	maxAWSSQSDelay           = time.Minute * 15 // Max supported SQS delay is 15 min: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html
+	maxAWSSQSWaitTimeSeconds = 20               // Max supported SQS long poll is 20s: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html
 )
 
 type SQSAPIV2 interface {
@@ -55,6 +56,7 @@ type Broker struct {
 	common.Broker
 	processingWG      sync.WaitGroup // use wait group to make sure task processing completes on interrupt signal
 	receivingWG       sync.WaitGroup
+	consumingMu       sync.Mutex // held by StartConsuming, so StopConsuming waits for it to finish
 	stopReceivingChan chan int
 	config            aws.Config
 	service           SQSAPIV2
@@ -88,6 +90,13 @@ func New(cnf *config.Config) iface.Broker {
 
 // StartConsuming enters a loop and waits for incoming messages
 func (b *Broker) StartConsuming(consumerTag string, concurrency int, taskProcessor iface.TaskProcessor) (bool, error) {
+	b.consumingMu.Lock()
+	defer b.consumingMu.Unlock()
+
+	// stops this call's receiving goroutine when StartConsuming returns, so a retry does not leave it holding messages
+	consumeDone := make(chan struct{})
+	defer close(consumeDone)
+
 	b.Broker.StartConsuming(consumerTag, concurrency, taskProcessor)
 	deliveries := make(chan *ReceivedMessages, concurrency)
 	pool := make(chan struct{}, concurrency)
@@ -101,16 +110,21 @@ func (b *Broker) StartConsuming(consumerTag string, concurrency int, taskProcess
 
 	go func() {
 		defer b.receivingWG.Done()
+		defer b.releaseUnstarted(deliveries)
 
 		log.INFO.Printf("[*] Waiting for messages on queue. To exit press CTRL+C\n")
 		for {
 			select {
-			// A way to stop this goroutine from b.StopConsuming
-			case <-b.stopReceivingChan:
-				close(deliveries)
+			// A way to stop this goroutine from b.StopConsuming, or when this StartConsuming returns
+			case <-b.GetStopChan():
+				return
+			case <-consumeDone:
 				return
 			case <-pool:
-				qURL := b.getQueueURL(taskProcessor)
+				qURL, ok := b.getQueueURLUnlessStopping(taskProcessor, consumeDone)
+				if !ok {
+					return
+				}
 				output, err := b.receiveMessage(qURL)
 				if err == nil && len(output.Messages) > 0 {
 					deliveries <- &ReceivedMessages{Delivery: output, queue: qURL}
@@ -129,8 +143,22 @@ func (b *Broker) StartConsuming(consumerTag string, concurrency int, taskProcess
 	}()
 
 	if err := b.consume(deliveries, concurrency, taskProcessor, pool); err != nil {
-		return b.GetRetry(), err
+		select {
+		// stopping anyway: finish the shutdown below rather than return before tasks finish
+		case <-b.GetStopChan():
+			log.ERROR.Printf("Queue consume error while stopping: %s", err)
+		default:
+			// not GetRetry(): a stop sets it false before closing the stop channel, and returning false
+			// would skip the waits below. The retried call finds the stop and waits instead.
+			return true, err
+		}
 	}
+
+	// Waiting for any tasks being processed to finish
+	b.processingWG.Wait()
+
+	// Waiting for the receiving goroutine to finish its last receive and release unstarted messages
+	b.receivingWG.Wait()
 
 	return b.GetRetry(), nil
 }
@@ -139,7 +167,9 @@ func (b *Broker) StartConsuming(consumerTag string, concurrency int, taskProcess
 func (b *Broker) StopConsuming() {
 	b.Broker.StopConsuming()
 
-	b.stopReceiving()
+	// Waiting for StartConsuming to return, so a task it starts during the stop is counted before processingWG.Wait
+	b.consumingMu.Lock()
+	defer b.consumingMu.Unlock()
 
 	// Waiting for any tasks being processed to finish
 	b.processingWG.Wait()
@@ -292,6 +322,38 @@ func (b *Broker) deleteOne(delivery *ReceivedMessages) error {
 	return nil
 }
 
+// releaseUnstarted makes messages received but never started visible again soon,
+// so they do not wait out the visibility timeout after the worker stops, then closes deliveries
+func (b *Broker) releaseUnstarted(deliveries chan *ReceivedMessages) {
+	for {
+		select {
+		case d := <-deliveries:
+			b.releaseOne(d)
+		default:
+			close(deliveries)
+			return
+		}
+	}
+}
+
+// releaseOne is a method that makes a delivery visible again in AWS SQS once receives already open
+// at the stop have returned, so another stopping worker's open receive cannot take it
+func (b *Broker) releaseOne(delivery *ReceivedMessages) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, msg := range delivery.Delivery.Messages {
+		_, err := b.service.ChangeMessageVisibility(ctx, &awssqs.ChangeMessageVisibilityInput{
+			QueueUrl:          delivery.queue,
+			ReceiptHandle:     msg.ReceiptHandle,
+			VisibilityTimeout: int32(b.receiveWaitSeconds() + 10),
+		})
+		if err != nil {
+			log.ERROR.Printf("error when releasing message %s on %s, Error=%s", aws.ToString(msg.MessageId), aws.ToString(delivery.queue), err)
+		}
+	}
+}
+
 // defaultQueueURL is a method returns the default queue url
 func (b *Broker) defaultQueueURL() *string {
 	return b.queueToURL(b.GetConfig().DefaultQueue)
@@ -321,11 +383,23 @@ func (b *Broker) receiveMessage(qURL *string) (*awssqs.ReceiveMessageOutput, err
 	if visibilityTimeout != nil {
 		input.VisibilityTimeout = int32(*visibilityTimeout)
 	}
-	result, err := b.service.ReceiveMessage(context.TODO(), input)
+	// bounded, because StopConsuming waits for an open receive to return
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(b.receiveWaitSeconds()+10)*time.Second)
+	defer cancel()
+	result, err := b.service.ReceiveMessage(ctx, input)
 	if err != nil {
 		return nil, err
 	}
 	return result, err
+}
+
+// receiveWaitSeconds returns how long a receive can wait for messages: the configured wait time,
+// or the SQS maximum when it is unset, since the queue's own wait time then applies
+func (b *Broker) receiveWaitSeconds() int {
+	if b.GetConfig().SQS != nil && b.GetConfig().SQS.WaitTimeSeconds > 0 {
+		return b.GetConfig().SQS.WaitTimeSeconds
+	}
+	return maxAWSSQSWaitTimeSeconds
 }
 
 // initializePool is a method which initializes concurrency pool
@@ -340,7 +414,18 @@ func (b *Broker) consumeDeliveries(deliveries <-chan *ReceivedMessages, concurre
 	select {
 	case err := <-errorsChan:
 		return false, err
-	case d := <-deliveries:
+	case d, ok := <-deliveries:
+		// closed by the receiving goroutine once stopping
+		if !ok {
+			return false, nil
+		}
+		// a delivery that arrives together with the stop is released, not started
+		select {
+		case <-b.GetStopChan():
+			b.releaseOne(d)
+			return false, nil
+		default:
+		}
 
 		b.processingWG.Add(1)
 
@@ -348,11 +433,18 @@ func (b *Broker) consumeDeliveries(deliveries <-chan *ReceivedMessages, concurre
 		// can be processed concurrently
 		go func() {
 
-			if err := b.consumeOne(d, taskProcessor); err != nil {
-				errorsChan <- err
-			}
+			err := b.consumeOne(d, taskProcessor)
 
 			b.processingWG.Done()
+
+			if err != nil {
+				select {
+				case errorsChan <- err:
+				// consume may have returned once stopping, so do not block on errorsChan
+				case <-b.GetStopChan():
+					log.ERROR.Printf("error when consuming the delivery while stopping. Error=%s", err)
+				}
+			}
 
 			if concurrency > 0 {
 				// give worker back to pool
@@ -398,6 +490,41 @@ func (b *Broker) getQueueURL(taskProcessor iface.TaskProcessor) *string {
 	}
 
 	return b.defaultQueueURL()
+}
+
+// getQueueURLUnlessStopping returns the queue to receive from next, or false once stopping or consumeDone is closed.
+// A custom queue handler can block until work shows up, so it must not hold up a stop.
+func (b *Broker) getQueueURLUnlessStopping(taskProcessor iface.TaskProcessor, consumeDone <-chan struct{}) (*string, bool) {
+	// the pool slot may have been picked over a stop that was ready at the same time
+	if b.stopping(consumeDone) {
+		return nil, false
+	}
+
+	qURLChan := make(chan *string, 1)
+	go func() {
+		qURLChan <- b.getQueueURL(taskProcessor)
+	}()
+
+	select {
+	case qURL := <-qURLChan:
+		// the handler may have returned after the stop: skip a long poll whose message would only be released
+		return qURL, !b.stopping(consumeDone)
+	case <-b.GetStopChan():
+	case <-consumeDone:
+	}
+	return nil, false
+}
+
+// stopping reports whether the broker is stopping or consumeDone is closed
+func (b *Broker) stopping(consumeDone <-chan struct{}) bool {
+	select {
+	case <-b.GetStopChan():
+		return true
+	case <-consumeDone:
+		return true
+	default:
+		return false
+	}
 }
 
 func (b *Broker) queueToURL(queue string) *string {
